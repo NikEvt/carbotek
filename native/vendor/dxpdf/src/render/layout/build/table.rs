@@ -3,7 +3,7 @@ use crate::model::{self, Block, Table, TableCell};
 use crate::render::dimension::Pt;
 use crate::render::geometry;
 use crate::render::layout::paragraph::DropCapInfo;
-use crate::render::layout::section::LayoutBlock;
+use crate::render::layout::section::{FloatingImageX, FloatingTableX, LayoutBlock};
 use crate::render::layout::table::{
     compute_column_widths, CellBorderConfig, CellBorderOverride, RowBidiOverride, TableCellInput,
     TableRowInput,
@@ -650,9 +650,9 @@ pub(super) fn build_table(
         width,
         None | Some(model::TableMeasure::Auto) | Some(model::TableMeasure::Nil)
     );
-    let cell_margins_h = default_cell_margins
-        .map(|m| Pt::from(m.left) + Pt::from(m.right))
-        .unwrap_or(Pt::ZERO);
+    let table_margins = default_cell_margins.unwrap_or(crate::model::geometry::EdgeInsets::ZERO);
+    let left_margin = Pt::from(table_margins.left);
+    let grid_padding = left_margin + Pt::from(table_margins.right);
     // §17.4.63 / Word heuristic: a full-width left-aligned table extends
     // beyond the body content area by its cell margins so cell content
     // aligns with surrounding paragraph text. Centered/right-aligned tables
@@ -671,6 +671,9 @@ pub(super) fn build_table(
         alignment,
         Some(model::Alignment::Center) | Some(model::Alignment::End)
     );
+    let extends_grid = extends_for_alignment
+        && matches!(width, Some(model::TableMeasure::Pct(pct)) if *pct >= Dimension::FULL);
+    let mut extra_width = Pt::ZERO;
     let target_width = match width {
         Some(model::TableMeasure::Pct(pct)) => {
             // §17.4.63 / §17.18.90: the `pct` scale is fiftieths of a percent,
@@ -701,12 +704,12 @@ pub(super) fn build_table(
             // at `w:tblW w:type="pct" w:w="5000"` inside a half-width cell
             // separates the two readings in one measurement.
             let ratio = pct.to_fraction();
-            let base = if *pct >= Dimension::FULL && extends_for_alignment {
-                available_width + cell_margins_h
+            if extends_grid {
+                extra_width = grid_padding * ratio;
+                (available_width + grid_padding) * ratio
             } else {
-                available_width
-            };
-            base * ratio
+                available_width * ratio
+            }
         }
         Some(model::TableMeasure::Twips(tw)) => Pt::from(*tw),
         _ => available_width, // auto/nil: use grid cols or available width
@@ -777,6 +780,29 @@ pub(super) fn build_table(
         .as_ref()
         .map(|b| convert_table_border_config(b, state));
 
+    let explicit_indent = match table_indent {
+        Some(model::TableMeasure::Twips(tw)) if tw.raw() != 0 => Some(Pt::from(*tw)),
+        _ => None,
+    };
+    let float_x = positioning.and_then(floating_table_x);
+    // Both modes undo the automatic left shift. Word 2013+ also measures
+    // later columns before tblCellMar widened the grid. Mode 14 keeps
+    // the extra width of the preceding columns.
+    let expanded_grid = extra_width > Pt::ZERO
+        && target_width > cell_spacing
+        && direction.unwrap_or(state.page_config.base_direction)
+            == crate::i18n::bidi::BaseDirection::Ltr;
+    let grid_shift = if expanded_grid && explicit_indent.is_none() && float_x.is_none() {
+        left_margin
+    } else {
+        Pt::ZERO
+    };
+    let grid_expansion = if expanded_grid && matches!(ctx.resolved.compatibility_mode, Some(15..)) {
+        extra_width / (target_width - cell_spacing)
+    } else {
+        0.0
+    };
+
     // Build rows by iterating cells and recursing into their content.
     let rows: Vec<TableRowInput> = t
         .rows
@@ -832,27 +858,29 @@ pub(super) fn build_table(
                     // Per-side cascade against the table default (see
                     // `build_table_cell` for the spec rationale): the horizontal
                     // padding contribution is the resolved left+right insets.
-                    let table_default =
-                        default_cell_margins.unwrap_or(crate::model::geometry::EdgeInsets::ZERO);
                     let resolved_h = match cell.properties.margins.get() {
-                        Some(partial) => partial.resolve_against(table_default),
-                        None => table_default,
+                        Some(partial) => partial.resolve_against(table_margins),
+                        None => table_margins,
                     };
                     let cell_margins_h = Pt::from(resolved_h.left) + Pt::from(resolved_h.right);
                     let inner_width = (cell_width - cell_margins_h).max(Pt::ZERO);
 
-                    (
-                        build_table_cell(
-                            cell,
-                            raw_table_style,
-                            default_cell_margins,
-                            &cond,
-                            inner_width,
-                            ctx,
-                            state,
-                        ),
-                        cell_width,
-                    )
+                    let mut input = build_table_cell(
+                        cell,
+                        raw_table_style,
+                        default_cell_margins,
+                        &cond,
+                        inner_width,
+                        ctx,
+                        state,
+                    );
+                    if grid_shift != Pt::ZERO || grid_expansion > 0.0 {
+                        adjust_cell_pictures(&mut input, || {
+                            let before: Pt = col_widths[..grid_start].iter().copied().sum();
+                            grid_shift - before * grid_expansion
+                        });
+                    }
+                    (input, cell_width)
                 })
                 .collect();
 
@@ -981,19 +1009,11 @@ pub(super) fn build_table(
     }
 
     // §17.4.57: floating table positioning.
-    //
-    // Horizontal positioning is partial: only `tblpXSpec` (`x_align`, below)
-    // and `rightFromText` (`right_gap`, which only widens the wrap-reservation
-    // width, not the table's own position) currently reach layout. `tblpX`
-    // (`pos.x`), `horzAnchor` and `leftFromText` are parsed into the model but
-    // not carried into `TableFloatInfo` — a horizontally-offset or
-    // margin/page-anchored-horizontally table places as if none of those were
-    // set.
     let float_info = positioning.map(|pos| {
         super::super::section::TableFloatInfo {
             right_gap: pos.right_from_text.map(Pt::from).unwrap_or(Pt::ZERO),
             bottom_gap: pos.bottom_from_text.map(Pt::from).unwrap_or(Pt::ZERO),
-            x_align: pos.x_align,
+            x: float_x,
             // §17.4.57: tblpY — absolute Y offset from the vertical anchor.
             y_offset: pos.y.map(Pt::from).unwrap_or(Pt::ZERO),
             // §17.4.57: default vertical anchor is "text".
@@ -1007,14 +1027,6 @@ pub(super) fn build_table(
     // §17.4.50: table indentation from left margin.
     // For full-width left-aligned tables, MS Word shifts the table left
     // by the default cell margin so cell content aligns with paragraph text.
-    let is_full_width = matches!(
-        width,
-        Some(model::TableMeasure::Pct(pct)) if *pct >= Dimension::FULL
-    );
-    let is_left_aligned = !matches!(
-        alignment,
-        Some(model::Alignment::Center) | Some(model::Alignment::End)
-    );
     // The shift is keyed on the *resolved* indent being zero, not on the
     // absence of a `tblInd` element. Those were the same question only while
     // the style level was unread: every built-in Word table style declares
@@ -1071,13 +1083,10 @@ pub(super) fn build_table(
         .and_then(|b| b.left.as_ref())
         .map(|l| crate::render::layout::table::borders::drawn_width(l) * 0.5)
         .unwrap_or(Pt::ZERO);
-    let indent = match table_indent {
-        Some(model::TableMeasure::Twips(tw)) if tw.raw() != 0 => Pt::from(*tw) - leading_border,
-        _ if is_full_width && is_left_aligned => -default_cell_margins
-            .map(|m| Pt::from(m.left))
-            .unwrap_or(Pt::ZERO)
-            .max(leading_border),
-        _ => -leading_border,
+    let indent = match explicit_indent {
+        Some(value) => value - leading_border,
+        None if extends_grid => -left_margin.max(leading_border),
+        None => -leading_border,
     };
 
     BuiltTable {
@@ -1089,6 +1098,57 @@ pub(super) fn build_table(
         alignment,
         direction,
         float_info,
+    }
+}
+
+fn floating_table_x(pos: &model::TablePositioning) -> Option<FloatingTableX> {
+    match pos.x_align {
+        Some(model::TableXAlign::Center) => Some(FloatingTableX::Center),
+        Some(model::TableXAlign::Right) => Some(FloatingTableX::Right),
+        Some(_) => None, // Keep the existing table alignment for other tblpXSpec values.
+        None if pos.horz_anchor.is_none() && pos.x.is_none() => None,
+        None => {
+            // An explicit anchor still selects its origin when tblpX is absent.
+            // [MS-OI29500] §2.1.162(b,c): Word ignores zero offsets from
+            // text with a non-text vertical anchor. Keep the table indent.
+            let anchor = pos.horz_anchor.unwrap_or(model::TableAnchor::Text);
+            let x = pos.x.unwrap_or(Dimension::ZERO);
+            if anchor == model::TableAnchor::Text
+                && pos.vert_anchor != Some(model::TableAnchor::Text)
+                && x == Dimension::ZERO
+                && pos.y.unwrap_or(Dimension::ZERO) == Dimension::ZERO
+            {
+                return None;
+            }
+            // §2.1.162(e): positive offsets are stored one twip above
+            // the displayed value.
+            let x = if x > Dimension::ZERO {
+                x - Dimension::new(1)
+            } else {
+                x
+            };
+            Some(FloatingTableX::Offset(anchor, Pt::from(x)))
+        }
+    }
+}
+
+/// Only adjust the owning cell's paragraphs. Nested tables already used
+/// their own grid and must still inherit this cell's text inset.
+fn adjust_cell_pictures(cell: &mut TableCellInput, adjustment: impl Fn() -> Pt) {
+    for block in &mut cell.blocks {
+        let LayoutBlock::Paragraph {
+            floating_images, ..
+        } = block
+        else {
+            continue;
+        };
+        for image in floating_images {
+            if let (true, FloatingImageX::Absolute(x)) =
+                (image.page_anchor.from_cell_left, &mut image.x)
+            {
+                *x += adjustment();
+            }
+        }
     }
 }
 
@@ -2698,21 +2758,9 @@ mod tests {
         assert_pt(m.right, 5.4, "the style's 108 twips, not restated");
     }
 
-    /// §17.4.57: which of `<w:tblpPr>`'s ten attributes reach layout.
-    ///
-    /// Five do — `rightFromText` and `bottomFromText` as the two wrap gaps,
-    /// `tblpY` as the offset, `vertAnchor`, and `tblpXSpec`. Two more are
-    /// dropped *structurally*: `TableFloatInfo` has no field for `horzAnchor`
-    /// or `tblpYSpec` at all, so nothing here could carry them. The remaining
-    /// three — `tblpX`, `leftFromText`, `topFromText` — are parsed and
-    /// deliberately not carried, which `build_table` states at the site: a
-    /// horizontally-offset table places as if none of them were set.
-    ///
-    /// Each dropped attribute is given a value no honoured field could be
-    /// mistaken for, so a wire crossed between `left`/`right`, `top`/`bottom`
-    /// or `x`/`y` shows up as a wrong number rather than as a missing one.
+    /// §17.4.57: leftFromText, topFromText and tblpYSpec are still unused.
     #[test]
-    fn five_of_tbl_p_prs_ten_attributes_reach_the_float_info() {
+    fn tbl_p_pr_preserves_anchors_offsets_and_wrap_gaps() {
         let props = model::TableProperties {
             width: measure(dxa(4000)),
             positioning: model::Dup::from(Some(model::TablePositioning {
@@ -2724,12 +2772,21 @@ mod tests {
                 horz_anchor: Some(model::TableAnchor::Margin),
                 x_align: Some(model::TableXAlign::Right),
                 y_align: Some(model::TableYAlign::Bottom),
-                x: Some(Dimension::new(9999)),
+                x: Some(Dimension::new(601)),
                 y: Some(Dimension::new(400)),
             })),
             overlap: model::Dup::from(Some(model::TableOverlap::Never)),
             ..Default::default()
         };
+        let mut position = props.positioning.cloned().unwrap();
+        position.x_align = None;
+        assert_eq!(
+            floating_table_x(&position),
+            Some(FloatingTableX::Offset(
+                model::TableAnchor::Margin,
+                Pt::new(30.0)
+            ))
+        );
         let f = build(&table_of(props, &[4000], 1))
             .float_info
             .expect("a tblpPr floats the table");
@@ -2742,7 +2799,11 @@ mod tests {
         assert_pt(f.bottom_gap, 10.0, "bottomFromText's 200, not topFromText");
         assert_pt(f.y_offset, 20.0, "tblpY's 400, not tblpX");
         assert_eq!(f.vert_anchor, model::TableAnchor::Page);
-        assert_eq!(f.x_align, Some(model::TableXAlign::Right));
+        assert_eq!(
+            f.x,
+            Some(FloatingTableX::Right),
+            "tblpXSpec wins over tblpX"
+        );
         assert_eq!(
             f.overlap,
             Some(model::TableOverlap::Never),
@@ -2788,7 +2849,7 @@ mod tests {
             model::TableAnchor::Text,
             "§17.4.57's default vertical anchor"
         );
-        assert_eq!(f.x_align, None);
+        assert_eq!(f.x, None);
 
         let overlap_only = model::TableProperties {
             width: measure(dxa(4000)),

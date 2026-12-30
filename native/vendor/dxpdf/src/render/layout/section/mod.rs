@@ -2341,7 +2341,7 @@ mod tests {
             float_info: Some(super::TableFloatInfo {
                 right_gap: Pt::ZERO,
                 bottom_gap: Pt::ZERO,
-                x_align: None,
+                x: None,
                 y_offset: Pt::new(y_offset),
                 vert_anchor: crate::model::TableAnchor::Page,
                 overlap: None,
@@ -3247,7 +3247,7 @@ mod tests {
             float_info: Some(super::TableFloatInfo {
                 right_gap: Pt::ZERO,
                 bottom_gap: Pt::ZERO,
-                x_align: None,
+                x: None,
                 y_offset: Pt::new(y_offset),
                 vert_anchor: crate::model::TableAnchor::Page,
                 overlap,
@@ -3581,7 +3581,7 @@ mod tests {
             Some(super::TableFloatInfo {
                 right_gap: Pt::ZERO,
                 bottom_gap: Pt::ZERO,
-                x_align: None,
+                x: None,
                 y_offset: Pt::ZERO,
                 vert_anchor: crate::model::TableAnchor::Page,
                 overlap: None,

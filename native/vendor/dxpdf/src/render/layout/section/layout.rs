@@ -22,7 +22,7 @@ use super::helpers::{
 };
 use super::types::{
     paragraph_top_edge, top_and_bottom_push, ContinuationState, FloatingImage, FloatingImageY,
-    FloatingShape, LayoutBlock, PageParity, WrapMode,
+    FloatingShape, FloatingTableX, LayoutBlock, PageParity, WrapMode,
 };
 use super::FLOAT_DEDUP_EPSILON_PT;
 use super::FOOTNOTE_SEPARATOR_GAP;
@@ -2506,26 +2506,6 @@ pub(crate) fn layout_section_with_clearance(
                         false,
                     );
 
-                    // §17.4.28 / §17.4.50: compute table x position.
-                    let table_x = table_x_offset(
-                        *alignment,
-                        *indent,
-                        table.size.width,
-                        content_width,
-                        config.margins.left,
-                        direction,
-                    );
-                    // §17.4.57: apply tblpXSpec horizontal alignment override.
-                    let table_x = match fi.x_align {
-                        Some(crate::model::TableXAlign::Center) => {
-                            config.margins.left + (content_width - table.size.width) * 0.5
-                        }
-                        Some(crate::model::TableXAlign::Right) => {
-                            config.margins.left + content_width - table.size.width
-                        }
-                        _ => table_x,
-                    };
-
                     // §17.4.57: anchor-page heuristic — if the cursor isn't
                     // already at top of page and the table won't fit below
                     // it, push the table to the next page before resolving
@@ -2646,6 +2626,49 @@ pub(crate) fn layout_section_with_clearance(
                             }
                         };
                         let slice_height = slice.size.height;
+
+                        // Resolve on the actual page: a page push can change the
+                        // current column. tblpXSpec takes precedence over tblpX.
+                        use crate::model::{Alignment, TableAnchor};
+                        let table_x = match fi.x {
+                            Some(FloatingTableX::Center) => {
+                                config.margins.left + (content_width - table_width) * 0.5
+                            }
+                            Some(FloatingTableX::Right) => {
+                                config.margins.left + content_width - table_width
+                            }
+                            Some(FloatingTableX::Offset(anchor, offset)) => {
+                                let (origin, width) = match anchor {
+                                    TableAnchor::Page => (Pt::ZERO, config.page_size.width),
+                                    TableAnchor::Margin => (config.margins.left, content_width),
+                                    TableAnchor::Text => (
+                                        col_x(state.current_col),
+                                        config.columns[state.current_col].width,
+                                    ),
+                                };
+                                // Word honors centered and end-aligned w:jc
+                                // within the anchor even with a numeric tblpX.
+                                match alignment {
+                                    Some(Alignment::Center | Alignment::End) => table_x_offset(
+                                        *alignment,
+                                        Pt::ZERO,
+                                        table_width,
+                                        width,
+                                        origin,
+                                        direction,
+                                    ),
+                                    _ => origin + offset,
+                                }
+                            }
+                            None => table_x_offset(
+                                *alignment,
+                                *indent,
+                                table_width,
+                                content_width,
+                                config.margins.left,
+                                direction,
+                            ),
+                        };
 
                         for mut cmd in slice.commands {
                             cmd.shift_y(y_start);

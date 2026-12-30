@@ -254,6 +254,151 @@ def test_page_offset_from_cell_edge(cell: bool, mode: int | None, flag: str | No
     assert box[:2] == pytest.approx((2 * (left + 0.05), 2 * (72 + 1.25)), abs=2)
 
 
+def _insert_first_column(root, width: int) -> None:
+    table = root.find(f".//{{{W}}}tbl")
+    row = table.find(f"{{{W}}}tr")
+    row.insert(
+        0, etree.fromstring(f'<w:tc xmlns:w="{W}"><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr><w:p/></w:tc>')
+    )
+    grid = table.find(f"{{{W}}}tblGrid")
+    grid[0].set(f"{{{W}}}w", str(width))
+    remaining = str(9360 - width)
+    etree.SubElement(grid, f"{{{W}}}gridCol", {f"{{{W}}}w": remaining})
+    row[1].find(f"{{{W}}}tcPr/{{{W}}}tcW").set(f"{{{W}}}w", remaining)
+
+
+def _check_cell_picture_x(edit, expected_left: float, *, mode: int = 15) -> None:
+    def position(root) -> None:
+        horizontal = root.find(f".//{{{WP}}}positionH")
+        horizontal.set("relativeFrom", "page")
+        horizontal[0].text = "635"  # 0.05 pt
+        edit(root)
+
+    docx = _edit_document(_document(cell=True, mode=mode), position)
+    (page,) = _pages(convert_docx_to_pdf(docx))
+    box = _color_box(page)
+    assert box is not None
+    # Word 16: check both edges. At X = 0 a clipped picture has the same first pixel.
+    assert (box[0], box[2]) == pytest.approx((2 * expected_left, 2 * (expected_left + 72)), abs=2)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "mode,side,margin,first_column,expected_left",
+    [
+        (15, "left", 0, 0, 0.05),
+        (15, "left", 72, 0, 72.05),
+        (15, "left", 72, 3120, 228.05),
+        (14, "left", 72, 4680, 318.30),
+        (14, "right", 72, 4680, 318.30),
+        (15, "right", 72, 4680, 306.05),
+    ],
+)
+def test_page_offset_with_table_cell_margins(
+    mode: int, side: str, margin: int, first_column: int, expected_left: float
+) -> None:
+    def configure(root) -> None:
+        root.find(f".//{{{W}}}pgMar").set(f"{{{W}}}left", str(margin * 20))
+        props = root.find(f".//{{{W}}}tblPr")
+        margins = etree.SubElement(props, f"{{{W}}}tblCellMar")
+        etree.SubElement(margins, f"{{{W}}}{side}", {f"{{{W}}}w": "480", f"{{{W}}}type": "dxa"})
+        if first_column:
+            _insert_first_column(root, first_column)
+
+    _check_cell_picture_x(configure, expected_left, mode=mode)
+
+
+def _position_table(root, horizontal: str, vertical: str, x: int | None) -> etree._Element:
+    props = root.find(f".//{{{W}}}tblPr")
+    position = etree.Element(
+        f"{{{W}}}tblpPr",
+        {f"{{{W}}}horzAnchor": horizontal, f"{{{W}}}vertAnchor": vertical, f"{{{W}}}tblpY": "0"},
+    )
+    if x is not None:
+        position.set(f"{{{W}}}tblpX", str(x))
+    props.insert(0, position)
+    # 240 pt wide, with a 72 pt left page margin.
+    props.find(f"{{{W}}}tblW").set(f"{{{W}}}type", "dxa")
+    for tag in ("tblW", "gridCol", "tcW"):
+        root.find(f".//{{{W}}}{tag}").set(f"{{{W}}}w", "4800")
+    return props
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "anchor,table_x,expected_left",
+    [("page", None, 0.05), ("page", 0, 0.05), ("page", 2880, 144.0), ("margin", 2880, 216.0), ("text", 2880, 216.0)],
+)
+def test_page_offset_in_floating_table(anchor: str, table_x: int | None, expected_left: float) -> None:
+    _check_cell_picture_x(lambda root: _position_table(root, anchor, "text", table_x), expected_left)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "horizontal,vertical,x,expected_left",
+    [
+        ("text", "page", 0, 96.05),
+        ("text", "text", 0, 72.05),
+        ("margin", "text", None, 72.05),
+        ("page", "text", 0, 0.05),
+    ],
+)
+def test_zero_table_offset_and_indent(horizontal: str, vertical: str, x: int | None, expected_left: float) -> None:
+    def configure(root) -> None:
+        props = _position_table(root, horizontal, vertical, x)
+        etree.SubElement(props, f"{{{W}}}tblInd", {f"{{{W}}}w": "480", f"{{{W}}}type": "dxa"})
+
+    _check_cell_picture_x(configure, expected_left)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "anchor,x,alignment,expected_left",
+    [
+        ("page", 0, "center", 186.05),
+        ("page", None, "center", 186.05),
+        ("page", 2880, "center", 186.05),
+        ("page", 0, "right", 372.05),
+        ("margin", 0, "center", 168.05),
+        ("margin", 0, "right", 264.05),
+        ("text", 0, "center", 168.05),
+        ("text", 0, "right", 264.05),
+    ],
+)
+def test_floating_table_alignment_with_unequal_margins(
+    anchor: str, x: int | None, alignment: str, expected_left: float
+) -> None:
+    def configure(root) -> None:
+        # With 72 pt left and 108 pt right, page and text centers differ by 18 pt.
+        root.find(f".//{{{W}}}pgMar").set(f"{{{W}}}right", "2160")
+        props = _position_table(root, anchor, "text", x)
+        etree.SubElement(props, f"{{{W}}}jc", {f"{{{W}}}val": alignment})
+
+    _check_cell_picture_x(configure, expected_left)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize("picture", [True, False])
+def test_zero_text_offset_preserves_centered_table(picture: bool) -> None:
+    def configure(root) -> None:
+        props = _position_table(root, "text", "page", 0)
+        etree.SubElement(props, f"{{{W}}}jc", {f"{{{W}}}val": "center"})
+        if not picture:
+            drawing = root.find(f".//{{{W}}}drawing")
+            drawing.getparent().remove(drawing)
+
+    if picture:
+        _check_cell_picture_x(configure, 186.05)
+        return
+
+    docx = _edit_document(_document(cell=True, mode=15), configure)
+    (page,) = _pages(convert_docx_to_pdf(docx))
+    # AFTER is the only ink. Its first letter starts at the centered table's left edge.
+    box = ImageChops.invert(page).getbbox()
+    assert box is not None
+    assert box[0] == pytest.approx(2 * 186, abs=4)
+
+
 @pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
 def test_page_offset_skips_only_the_owning_cells_padding() -> None:
     def nest(root) -> None:
@@ -295,15 +440,7 @@ def test_page_axes_in_a_displaced_second_table_cell(horizontal: str, vertical: s
             f'<w:p xmlns:w="{W}"><w:pPr><w:spacing w:line="2400" w:lineRule="exact"/></w:pPr><w:r><w:t>PADDING</w:t></w:r></w:p>'
         )
         body.insert(0, padding)
-        table = body.find(f"{{{W}}}tbl")
-        row = table.find(f"{{{W}}}tr")
-        row.insert(
-            0, etree.fromstring(f'<w:tc xmlns:w="{W}"><w:tcPr><w:tcW w:w="4680" w:type="dxa"/></w:tcPr><w:p/></w:tc>')
-        )
-        grid = table.find(f"{{{W}}}tblGrid")
-        grid[0].set(f"{{{W}}}w", "4680")
-        etree.SubElement(grid, f"{{{W}}}gridCol", {f"{{{W}}}w": "4680"})
-        row[1].find(f"{{{W}}}tcPr/{{{W}}}tcW").set(f"{{{W}}}w", "4680")
+        _insert_first_column(root, 4680)
 
     original = _edit_document(_document(cell=True), displace)
     baseline = _color_box(_pages(convert_docx_to_pdf(original))[0])
