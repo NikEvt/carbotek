@@ -784,7 +784,8 @@ pub(super) fn build_table(
         Some(model::TableMeasure::Twips(tw)) if tw.raw() != 0 => Some(Pt::from(*tw)),
         _ => None,
     };
-    let float_x = positioning.and_then(floating_table_x);
+    let float_x =
+        positioning.and_then(|pos| floating_table_x(pos, ctx.resolved.compatibility_mode));
     // Both modes undo the automatic left shift. Word 2013+ also measures
     // later columns before tblCellMar widened the grid. Mode 14 keeps
     // the extra width of the preceding columns.
@@ -1101,17 +1102,35 @@ pub(super) fn build_table(
     }
 }
 
-fn floating_table_x(pos: &model::TablePositioning) -> Option<FloatingTableX> {
-    match pos.x_align {
-        Some(model::TableXAlign::Center) => Some(FloatingTableX::Center),
-        Some(model::TableXAlign::Right) => Some(FloatingTableX::Right),
-        Some(_) => None, // Keep the existing table alignment for other tblpXSpec values.
-        None if pos.horz_anchor.is_none() && pos.x.is_none() => None,
+fn floating_table_x(
+    pos: &model::TablePositioning,
+    compatibility_mode: Option<u32>,
+) -> Option<(model::TableAnchor, FloatingTableX)> {
+    use model::TableXAlign;
+    let anchor = pos.horz_anchor.unwrap_or(model::TableAnchor::Text);
+    let x = match pos.x_align {
+        Some(spec) => {
+            // Word 16 PDF measurements for tblpXSpec, independent of table
+            // width. Mode 15 puts the right edge 0.75 pt inside the anchor.
+            // Legacy modes extend each side by 0.5 pt. Center splits the
+            // difference. These adjustments do not apply to jc or tblpX.
+            let (left, right) = if matches!(compatibility_mode, Some(15..)) {
+                (Pt::ZERO, Pt::new(-0.75))
+            } else {
+                (Pt::new(-0.5), Pt::new(0.5))
+            };
+            match spec {
+                TableXAlign::Left => FloatingTableX::Left(left),
+                TableXAlign::Center => FloatingTableX::Center((left + right) * 0.5),
+                TableXAlign::Right => FloatingTableX::Right(right),
+                TableXAlign::Inside | TableXAlign::Outside => return None,
+            }
+        }
+        None if pos.horz_anchor.is_none() && pos.x.is_none() => return None,
         None => {
             // An explicit anchor still selects its origin when tblpX is absent.
             // [MS-OI29500] §2.1.162(b,c): Word ignores zero offsets from
             // text with a non-text vertical anchor. Keep the table indent.
-            let anchor = pos.horz_anchor.unwrap_or(model::TableAnchor::Text);
             let x = pos.x.unwrap_or(Dimension::ZERO);
             if anchor == model::TableAnchor::Text
                 && pos.vert_anchor != Some(model::TableAnchor::Text)
@@ -1127,9 +1146,10 @@ fn floating_table_x(pos: &model::TablePositioning) -> Option<FloatingTableX> {
             } else {
                 x
             };
-            Some(FloatingTableX::Offset(anchor, Pt::from(x)))
+            FloatingTableX::Offset(Pt::from(x))
         }
-    }
+    };
+    Some((anchor, x))
 }
 
 /// Only adjust the owning cell's paragraphs. Nested tables already used
@@ -2781,10 +2801,10 @@ mod tests {
         let mut position = props.positioning.cloned().unwrap();
         position.x_align = None;
         assert_eq!(
-            floating_table_x(&position),
-            Some(FloatingTableX::Offset(
+            floating_table_x(&position, None),
+            Some((
                 model::TableAnchor::Margin,
-                Pt::new(30.0)
+                FloatingTableX::Offset(Pt::new(30.0))
             ))
         );
         let f = build(&table_of(props, &[4000], 1))
@@ -2801,8 +2821,11 @@ mod tests {
         assert_eq!(f.vert_anchor, model::TableAnchor::Page);
         assert_eq!(
             f.x,
-            Some(FloatingTableX::Right),
-            "tblpXSpec wins over tblpX"
+            Some((
+                model::TableAnchor::Margin,
+                FloatingTableX::Right(Pt::new(0.5))
+            )),
+            "tblpXSpec wins over tblpX and keeps horzAnchor"
         );
         assert_eq!(
             f.overlap,

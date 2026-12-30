@@ -70,13 +70,14 @@ impl WrapMode {
     }
 }
 
-/// §17.4.57: a floating table can override the normal table indent
-/// with either tblpXSpec or a numeric tblpX, including an explicit zero.
+/// §17.4.57: numeric tblpX or a physical tblpXSpec alignment.
+/// The alignment variants carry Word's sub-point edge adjustments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FloatingTableX {
-    Center,
-    Right,
-    Offset(crate::model::TableAnchor, Pt),
+    Offset(Pt),
+    Left(Pt),
+    Center(Pt),
+    Right(Pt),
 }
 
 /// §17.4.58: positioning data for a floating table.
@@ -86,7 +87,7 @@ pub struct TableFloatInfo {
     pub right_gap: Pt,
     /// Gap between the table's bottom edge and surrounding text.
     pub bottom_gap: Pt,
-    pub x: Option<FloatingTableX>,
+    pub x: Option<(crate::model::TableAnchor, FloatingTableX)>,
     /// §17.4.58: absolute Y offset from the vertical anchor.
     pub y_offset: Pt,
     /// §17.4.58: vertical anchor reference (text / margin / page).

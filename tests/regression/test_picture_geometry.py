@@ -267,15 +267,18 @@ def _insert_first_column(root, width: int) -> None:
     row[1].find(f"{{{W}}}tcPr/{{{W}}}tcW").set(f"{{{W}}}w", remaining)
 
 
-def _check_cell_picture_x(edit, expected_left: float, *, mode: int = 15) -> None:
+def _cell_picture_pdf(edit, mode: int) -> bytes:
     def position(root) -> None:
         horizontal = root.find(f".//{{{WP}}}positionH")
         horizontal.set("relativeFrom", "page")
         horizontal[0].text = "635"  # 0.05 pt
         edit(root)
 
-    docx = _edit_document(_document(cell=True, mode=mode), position)
-    (page,) = _pages(convert_docx_to_pdf(docx))
+    return convert_docx_to_pdf(_edit_document(_document(cell=True, mode=mode), position))
+
+
+def _check_cell_picture_x(edit, expected_left: float, *, mode: int = 15) -> None:
+    (page,) = _pages(_cell_picture_pdf(edit, mode))
     box = _color_box(page)
     assert box is not None
     # Word 16: check both edges. At X = 0 a clipped picture has the same first pixel.
@@ -327,10 +330,93 @@ def _position_table(root, horizontal: str, vertical: str, x: int | None) -> etre
 @pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
 @pytest.mark.parametrize(
     "anchor,table_x,expected_left",
-    [("page", None, 0.05), ("page", 0, 0.05), ("page", 2880, 144.0), ("margin", 2880, 216.0), ("text", 2880, 216.0)],
+    [
+        ("page", None, 0.05),
+        ("page", 0, 0.05),
+        ("page", 2880, 144.0),
+        ("margin", 2880, 216.0),
+        ("text", 2880, 216.0),
+        ("page", -2880, 0.05),
+        ("margin", -2880, 0.05),
+        ("margin", -480, 48.0),
+        ("text", -480, 48.0),
+    ],
 )
 def test_page_offset_in_floating_table(anchor: str, table_x: int | None, expected_left: float) -> None:
     _check_cell_picture_x(lambda root: _position_table(root, anchor, "text", table_x), expected_left)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+def test_negative_table_x_keeps_text_visible_and_reserves_the_same_wrap_area_as_zero() -> None:
+    import pypdfium2
+
+    def text_positions(x: int) -> tuple[float, float]:
+        def configure(root) -> None:
+            _position_table(root, "page", "text", x)
+            drawing = root.find(f".//{{{W}}}drawing")
+            drawing.getparent().remove(drawing)
+            table = root.find(f".//{{{W}}}tbl")
+            table.addnext(etree.fromstring(f'<w:p xmlns:w="{W}"><w:r><w:t>BODY</w:t></w:r></w:p>'))
+
+        docx = _edit_document(_document(cell=True, mode=15), configure)
+        with pypdfium2.PdfDocument(convert_docx_to_pdf(docx)) as pdf:
+            assert len(pdf) == 1
+            page = pdf[0]
+            text = page.get_textpage()
+            try:
+                content = text.get_text_range()
+                assert "AFTER" in content and "BODY" in content
+                return text.get_charbox(content.index("AFTER"))[0], text.get_charbox(content.index("BODY"))[0]
+            finally:
+                text.close()
+
+    # AFTER is inside the 240 pt table. BODY wraps alongside it.
+    reference = text_positions(0)
+    assert reference == pytest.approx((0, 240), abs=3)
+    assert text_positions(-2880) == pytest.approx(reference, abs=0.1)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "anchor,spec,x,mode,jc,expected_left",
+    [
+        ("page", "left", None, 15, None, 0.05),
+        ("page", "center", None, 15, None, 185.675),
+        ("page", "right", None, 15, None, 371.30),
+        ("page", "left", 2880, 15, None, 0.05),
+        ("page", "right", 2880, 15, None, 371.30),
+        ("margin", "left", None, 15, None, 72.05),
+        ("margin", "center", None, 15, None, 167.675),
+        ("margin", "right", None, 15, None, 263.30),
+        ("text", "right", None, 15, None, 263.30),
+        ("page", "left", None, 14, None, -0.45),
+        ("page", "center", None, 14, None, 186.05),
+        ("page", "right", None, 14, None, 372.55),
+        ("page", "right", None, 15, "center", 186.05),
+        ("page", "center", None, 15, "right", 372.05),
+        ("page", "right", None, 15, "left", 371.30),
+    ],
+)
+def test_floating_table_x_spec_uses_anchor(
+    anchor: str, spec: str, x: int | None, mode: int, jc: str | None, expected_left: float
+) -> None:
+    import pypdfium2
+
+    def configure(root) -> None:
+        # Unequal margins distinguish the page center from the text center.
+        root.find(f".//{{{W}}}pgMar").set(f"{{{W}}}right", "2160")
+        props = _position_table(root, anchor, "text", x)
+        props.find(f"{{{W}}}tblpPr").set(f"{{{W}}}tblpXSpec", spec)
+        if jc:
+            etree.SubElement(props, f"{{{W}}}jc", {f"{{{W}}}val": jc})
+
+    # Word 16: the sub-point difference between tblpXSpec and jc is smaller
+    # than the raster check's tolerance. Measure both edges in PDF points.
+    with pypdfium2.PdfDocument(_cell_picture_pdf(configure, mode)) as pdf:
+        assert len(pdf) == 1
+        page = pdf[0]
+        (image,) = page.get_objects(filter=[pypdfium2.raw.FPDF_PAGEOBJ_IMAGE], max_depth=5)
+        assert image.get_bounds()[::2] == pytest.approx((expected_left, expected_left + 72), abs=0.1)
 
 
 @pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")

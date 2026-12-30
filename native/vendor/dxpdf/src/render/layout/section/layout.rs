@@ -2631,13 +2631,7 @@ pub(crate) fn layout_section_with_clearance(
                         // current column. tblpXSpec takes precedence over tblpX.
                         use crate::model::{Alignment, TableAnchor};
                         let table_x = match fi.x {
-                            Some(FloatingTableX::Center) => {
-                                config.margins.left + (content_width - table_width) * 0.5
-                            }
-                            Some(FloatingTableX::Right) => {
-                                config.margins.left + content_width - table_width
-                            }
-                            Some(FloatingTableX::Offset(anchor, offset)) => {
+                            Some((anchor, position)) => {
                                 let (origin, width) = match anchor {
                                     TableAnchor::Page => (Pt::ZERO, config.page_size.width),
                                     TableAnchor::Margin => (config.margins.left, content_width),
@@ -2646,8 +2640,8 @@ pub(crate) fn layout_section_with_clearance(
                                         config.columns[state.current_col].width,
                                     ),
                                 };
-                                // Word honors centered and end-aligned w:jc
-                                // within the anchor even with a numeric tblpX.
+                                // Center/end jc uses the anchor directly, even
+                                // when the table also specifies tblpXSpec.
                                 match alignment {
                                     Some(Alignment::Center | Alignment::End) => table_x_offset(
                                         *alignment,
@@ -2657,7 +2651,17 @@ pub(crate) fn layout_section_with_clearance(
                                         origin,
                                         direction,
                                     ),
-                                    _ => origin + offset,
+                                    _ => {
+                                        let space = width - table_width;
+                                        match position {
+                                            // A negative tblpX can still land on the page.
+                                            // Clamp the resolved X for both paint and wrap.
+                                            FloatingTableX::Offset(x) => (origin + x).max(Pt::ZERO),
+                                            FloatingTableX::Left(x) => origin + x,
+                                            FloatingTableX::Center(x) => origin + space * 0.5 + x,
+                                            FloatingTableX::Right(x) => origin + space + x,
+                                        }
+                                    }
                                 }
                             }
                             None => table_x_offset(

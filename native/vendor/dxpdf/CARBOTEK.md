@@ -60,7 +60,9 @@ Floating pictures without text wrapping (`wrapNone`), for example a signature dr
    Floating tables in the document body use the same X for painting and text wrapping.
    With an explicit horizontal anchor, a missing `tblpX` means zero. Center and end
    alignment use the anchor's width. Zero offsets from text with a non-text vertical
-   anchor keep the ordinary table alignment and indent. `tblpXSpec` takes precedence.
+   anchor keep the ordinary table alignment and indent. For `tblpXSpec`, left, center and
+   right use the selected anchor and take precedence over `tblpX`. A negative offset
+   is preserved up to the left page edge, including positions inside the page margin.
    Other page/margin references are handled independently on each axis.
    Their absolute coordinates are resolved after pagination and header/footer placement, against
    the final logical page parity. Table/cell translations and repeated header rows no longer add
